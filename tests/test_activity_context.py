@@ -5,12 +5,14 @@ import json
 import time
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 
 from timetrace.common.config import StorageConfig
 from timetrace.common.models import CaptureContext
 from timetrace.server.agent import tools
 from timetrace.server.agent.activity_context import iso
+from timetrace.server.api.app import create_app
 from timetrace.server.db import Database
 from timetrace.server.mcp_layer.server import build_mcp_server
 from timetrace.server.tz import use_tz
@@ -444,6 +446,8 @@ async def test_mcp_and_agent_expose_same_new_contracts(db):
     schemas = {t["function"]["name"] for t in tools.TOOL_SCHEMAS}
     for name, args in [
         ("get_latest_activity", {"device_id": A}),
+        ("get_app_sessions", dict(app="Editor", **bounds())),
+        ("get_system_health", dict(device_id=A, **bounds())),
         ("get_activity_overview", dict(period="custom", device_id=A, **bounds())),
         ("get_recent_activity", dict(order="desc", device_id=A, **bounds())),
         (
@@ -458,3 +462,112 @@ async def test_mcp_and_agent_expose_same_new_contracts(db):
         assert direct["timezone"] == remote["timezone"]
         if name == "get_recent_activity":
             assert direct["items"] == remote["items"] and remote["order"] == "desc"
+
+
+async def test_session_union_clips_edges_and_keeps_gap_out_of_elapsed_time(db):
+    # First window crosses midnight. The nested and overlapping captures are
+    # on other devices. A gap of exactly 15 minutes still joins the session.
+    for left, right, device in [
+        (-30_000, 60_000, A),
+        (10_000, 20_000, B),
+        (30_000, 90_000, None),
+        (990_000, 1_000_001, A),
+        (2_000_000, 2_020_000, B),
+    ]:
+        rid = await record(db, T + left, device)
+        await db.close_record(rid, ts_end=T + right)
+    window = bounds(T, T + 2_010_000)
+    result = await tools.get_app_sessions(db, app="EDITOR.exe", limit=1, **window)
+    assert result["total_seconds"] == 110.001
+    assert result["record_count"] == 5 and result["session_count"] == 2
+    assert result["has_more"] and result["next_offset"] == 1
+    first = result["sessions"][0]
+    assert first["active_seconds"] == 100.001
+    assert first["span_seconds"] == 1000.001 and first["start_iso"] == iso(T)
+    assert set(first["device_ids"]) == {A, B, "_unknown_device"}
+    page = await tools.get_app_sessions(db, app="Editor", offset=1, **window)
+    assert page["total_seconds"] == result["total_seconds"]
+    assert page["sessions"][0]["end_iso"] == window["end_iso"]
+    assert not page["has_more"] and page["next_offset"] is None
+    scoped = await tools.get_app_sessions(db, app="Editor", device_id=A, gap_minutes=0, **window)
+    assert scoped["session_count"] == 2 and scoped["total_seconds"] == 70.001
+    assert not (await tools.get_app_sessions(db, app="Edit", **window))["sessions"]
+
+
+async def test_session_invalid_legacy_spans_and_open_rows_are_excluded(db):
+    for i, duration in enumerate((300_000, 300_001, -1, 0, None)):
+        ts = T + i * 400_000
+        rid = await record(db, ts)
+        if duration is not None:
+            await db.conn.execute("UPDATE records SET ts_end=? WHERE id=?", (ts + duration, rid))
+            await db.conn.commit()
+    result = await tools.get_app_sessions(db, app="Editor", **bounds())
+    assert result["record_count"] == 1 and result["total_seconds"] == 300
+
+
+async def test_health_reports_replay_backlog_gaps_and_unverified_summary(db):
+    old = await record(db, T, title="private title")
+    await db.close_record(old, ts_end=T + 60_000)
+    new = await record(db, T + H)
+    await db.mark_pending(old)
+    await db.mark_pending(new)
+    await db.save_description(new, "private analysis")
+    await db.conn.execute(
+        "UPDATE analysis_results SET status='vlm_done', category_final='work', "
+        "text_embedding=X'01' WHERE record_id=?",
+        (new,),
+    )
+    await db.conn.executemany(
+        "UPDATE records SET created_at=? WHERE id=?", [(T + 2 * H, old), (T + H - 100, new)]
+    )
+    await db.conn.commit()
+    await record(db, T, device=None)
+    await summary(db, "1h", T, T + H, text="private narrative")
+    await summary(db, "5min", T, T + 300_000)  # overlapping child
+    await summary(db, "1h", T + H, T + 2 * H, count=2)
+    result = await tools.get_system_health(db, **bounds())
+    assert "private" not in json.dumps(result)
+    devices = {d["device_id"]: d for d in result["devices"]}
+    assert result["record_count"] == 3 and devices["_unknown_device"]["record_count"] == 1
+    assert devices[C]["last_capture_at"] is None and devices[C]["summary"]["coverage_ratio"] is None
+    office = devices[A]
+    assert office["last_capture_at"] == iso(T + H)
+    assert office["last_received_at"] == iso(T + 2 * H)
+    assert office["upload"]["negative_delay_records"] == 1
+    assert office["upload"]["over_5min_records"] == 1
+    assert office["upload"]["max_seconds"] == 7200
+    assert office["upload"]["client_outbox_pending"] is None
+    assert office["capture_gaps"]["longest"][0]["seconds"] == 3540
+    assert office["analysis"]["pending"] == 1
+    for field in ("classified", "embedded", "described", "vlm_done"):
+        assert office["analysis"][field] == 1
+    assert office["summary"]["coverage_ratio"] == 0.5
+    assert office["summary"]["source_mismatch_windows"] == 1
+    scoped = await tools.get_system_health(db, device_id=A, **bounds(T, T + H))
+    assert scoped["record_count"] == 1 and len(scoped["devices"]) == 1
+    assert scoped["devices"][0]["last_capture_at"] == iso(T + H)
+    replay = await tools.get_system_health(db, device_id=A, **bounds(T + 2 * H, T + 3 * H))
+    assert replay["record_count"] == 0
+    assert replay["devices"][0]["upload"]["pre_window_records_received"] == 1
+
+
+async def test_insight_contracts_rest_validation_and_timezone(db):
+    rid = await record(db, T)
+    await db.close_record(rid, ts_end=T + 1234)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(db)),
+        base_url="http://test",
+        headers={"X-Timezone": "Asia/Tokyo"},
+    ) as api:
+        query = {"app": "Editor", "start_iso": "2001-01-01T09:00", "end_iso": "2001-01-01T10:00"}
+        response = await api.get("/v1/app-sessions", params=query)
+        assert response.json()["sessions"][0]["start_iso"] == "2001-01-01T09:00:00.000+09:00"
+        assert response.json()["total_seconds"] == 1.234
+        for path, args in [
+            ("/v1/app-sessions", {"app": "  "}),
+            ("/v1/app-sessions", {"app": "app", "gap_minutes": -1}),
+            ("/v1/system-health", {"device_id": "bad"}),
+            ("/v1/system-health", {"start_iso": "2001-01-01"}),
+            ("/v1/system-health", {"start_iso": "2001-01-01", "end_iso": "2001-03-01"}),
+        ]:
+            assert (await api.get(path, params=args)).status_code == 422

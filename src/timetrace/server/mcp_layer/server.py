@@ -14,6 +14,8 @@ External agents see these tools:
   - ``get_latest_activity`` — latest captured observation per device, not presence
   - ``get_activity_overview`` — per-device coarse-to-fine summary fallback + coverage
   - ``get_app_breakdown`` / ``get_category_stats`` — duration aggregates
+  - ``get_app_sessions`` — foreground union and dated sessions for one app
+  - ``get_system_health`` — upload, analysis, coverage and capture gaps
   - ``search_summaries`` — the memory-pyramid narrative layer (per-window
     流水账/重点/评价), fold coarse→fine; the efficient "what did I do" path
   - ``list_devices`` — capture devices (id / name / owner description) for
@@ -32,6 +34,7 @@ from typing import TYPE_CHECKING
 import structlog
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 from timetrace.server.agent import tools as agent_tools
 from timetrace.server.agent.runner import AgentRunner
@@ -72,7 +75,11 @@ _MCP_ALLOWED_ORIGINS = [
 
 
 def build_mcp_server(
-    db: Database, vlm_cfg: VLMConfig | None, embedding: EmbeddingClient | None = None
+    db: Database,
+    vlm_cfg: VLMConfig | None,
+    embedding: EmbeddingClient | None = None,
+    *,
+    background_tasks: dict | None = None,
 ) -> FastMCP:
     """Construct a FastMCP server wired to a Database and optional VLM endpoint.
 
@@ -236,6 +243,72 @@ def build_mcp_server(
             limit=limit,
         )
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def get_app_sessions(
+        app: str,
+        hours_back: int = 24,
+        period: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        device_id: str | None = None,
+        gap_minutes: int = 15,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict:
+        """When and how long was one app in the foreground? Returns totals and sessions.
+
+        app is an exact app or process name (ASCII case insensitive), e.g. Editor
+        or editor.exe. Use get_app_breakdown to discover names. Overlaps across
+        devices count once. Gap <= gap_minutes (0..1440) joins sessions without
+        contributing active seconds. Closed records only, clipped to [start,end).
+        Rolling 1..720 hours or period=today/this_week/this_month (local midnight)
+        or custom with both ISO bounds (<=31 days). Optional device_id.
+        limit=1..2000. For more, pass next_offset as offset and reuse returned
+        window bounds as start_iso/end_iso without a named period. Totals span all pages.
+        """
+        return await agent_tools.get_app_sessions(
+            db,
+            app=app,
+            hours_back=hours_back,
+            period=period,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            device_id=device_id,
+            gap_minutes=gap_minutes,
+            limit=limit,
+            offset=offset,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def get_system_health(
+        hours_back: int = 168,
+        period: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        device_id: str | None = None,
+        gap_minutes: int = 15,
+    ) -> dict:
+        """Check TimeTrace capture, delivery, analysis and summary health per device.
+
+        Last capture, contact and receipt are independent all-time observations.
+        Window stats use capture time. Upload latency uses received records only,
+        not the client outbox. Check analysis queues, failed rows, summary coverage
+        and the ten longest internal gaps over gap_minutes (0..1440). Gaps do not
+        establish user absence or capture failure. No activity text is returned.
+        Rolling 1..720 hours (default 7 days) or period=today/this_week/this_month
+        (local midnight) or custom with both ISO bounds (<=31 days).
+        """
+        return await agent_tools.get_system_health(
+            db,
+            hours_back=hours_back,
+            period=period,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            device_id=device_id,
+            gap_minutes=gap_minutes,
+            background_tasks=background_tasks,
+        )
+
     @mcp.tool()
     async def get_app_breakdown(
         hours_back: int = 24,
@@ -248,7 +321,7 @@ def build_mcp_server(
         """Aggregate captured active duration per app, descending.
 
         Per-record spans are clamped (sleep/lid artifacts contribute 0). Use for
-        "how much time did I spend in X".
+        app rankings. For one known app and its usage windows use get_app_sessions.
 
         Args:
             period: today / this_week / this_month / custom — civil periods in

@@ -382,6 +382,7 @@ _FTS_MIN_LEN = 3
 # Read-side bucket for records captured before device identity existed (NULL
 # ``records.device_id``). Never guessed onto a real device.
 UNKNOWN_DEVICE = "_unknown_device"
+DEVICE_SCOPE_SQL = f"COALESCE(device_id, '{UNKNOWN_DEVICE}')"
 
 
 def normalize_device_filter(device_id: str | None) -> str | None:
@@ -521,6 +522,12 @@ class SqliteDatabase:
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_unknown_ts "
             "ON records(ts_start DESC, id DESC) WHERE device_id IS NULL"
+        )
+        # Index replay order independently of the capture-time indexes, including
+        # legacy rows. A plain device_id prefix displaces idx_records_unknown_ts.
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_device_received "
+            f"ON records({DEVICE_SCOPE_SQL}, created_at DESC)"
         )
         await self._conn.commit()
 

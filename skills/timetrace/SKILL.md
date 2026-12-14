@@ -1,6 +1,6 @@
 ---
 name: timetrace
-description: 查询并标注 TimeTrace 的本地活动记忆——用户电脑上记录过的窗口、截图与 AI 自动分类。当用户问"我最近/今天/这几天在干嘛""在某个应用/网站上花了多久""帮我看看时间都花哪了"，或要给某段活动打/改分类标签时使用本技能。只读 + 仅打标签，绝不删除或修改记录本身。
+description: 查询 TimeTrace 的近期活动、应用前台时长和使用时段，检查采集、上传、分析和摘要的运行情况与记录缺口，按用户要求标注分类。
 ---
 
 # TimeTrace 活动记忆技能
@@ -34,9 +34,11 @@ timetrace-server tokens add claude-code      # 铸一个标签为 claude-code �
 
 ### 2. 把 MCP server 加进 Claude Code
 
+将示例中的主机名和端口换成自己的私有 HTTPS 入口。已接入时直接查看当前工具清单。
+
 ```bash
 claude mcp add --transport http timetrace \
-  https://timetrace.yukirin.me/mcp/ \
+  https://YOUR_HOST.YOUR_TAILNET.ts.net:19445/mcp/ \
   --header "Authorization: Bearer tt_live_你刚铸的token"
 ```
 
@@ -49,7 +51,7 @@ claude mcp add --transport http timetrace \
   "mcpServers": {
     "timetrace": {
       "type": "http",
-      "url": "https://timetrace.yukirin.me/mcp/",
+      "url": "https://YOUR_HOST.YOUR_TAILNET.ts.net:19445/mcp/",
       "headers": { "Authorization": "Bearer tt_live_你刚铸的token" }
     }
   }
@@ -72,7 +74,11 @@ URL 末尾的 `/` 不能省（服务端 streamable handler 挂在 mount 根）�
 
 - **`get_recent_activity(hours_back=24, limit=50, order="asc", cursor=None)`** — 原始记录分页，默认最早在前；`desc` 最新在前。返回 `order`、固定时间窗、`has_more`、不透明 `next_cursor`。页尾不是全局最新。翻页把游标原样传回，保持 `device_id/order`，可省略起止时间（游标已固定）；直到 `has_more=false`。新游标同时排除首屏之后新入库的记录，分析状态仍可能更新。旧 record ID 游标仍兼容读取。
 
-- **`get_app_breakdown(period=None, hours_back=24, top_n=20)`** — 统计每个应用的累计活跃时长（秒），降序。回答 **"在 X 上花了多久"** 用它。「今天/本周/本月」传 `period=today/this_week/this_month`（按请求时区的自然日，4 点切日）；`hours_back` 只表示滚动的最近 N 小时。`get_category_stats` 同样支持 `period`。
+- **`get_app_sessions(app, hours_back=24, gap_minutes=15, limit=100, offset=0)`** — 单个应用的时长和时段首选。按应用名或进程名精确匹配，跨设备重叠只算一次。报告总量 `total_seconds` 和每段 `active_seconds`，说明合并间隙，勿把 `span_seconds` 计为前台时间。若 `has_more`，用返回的窗口起止作 `start_iso/end_iso`、`next_offset` 作 `offset` 继续。总量只取一次。
+
+- **`get_system_health(hours_back=168, gap_minutes=15)`** — 运行检查首选。先查各设备最后采集、联系和入库时间，再查迟到上传、分析积压、摘要覆盖率和记录缺口。客户端队列数为空表示服务端未知。缺口只表示观测中断，判断原因需进一步核对。两个新工具均支持 `device_id` 和按请求时区零点起算的 `period=today/this_week/this_month`，或成对的 ISO 起止时间，范围最多 31 天。
+
+- **`get_app_breakdown(period=None, hours_back=24, top_n=20)`** — 用于应用排名和查找准确的应用名。按记录时长相加，旧版 `period` 按请求时区 4 点切日。跨工具对齐范围时传明确起止。
 
 - **`get_category_stats(hours_back=24, top_n=20)`** — 统计某时间窗内每个**分类**（AI 自动打的标签，如 `work` 工作、`entertainment` 娱乐）的累计时长（秒）。回答 **"我把时间花在哪类事情上"** 用它。还没分类的记录归入 `_unclassified`，与真正的 `uncategorized` 区分。
 
@@ -98,7 +104,8 @@ URL 末尾的 `/` 不能省（服务端 streamable handler 挂在 mount 根）�
 
 - **"我最近在干嘛？"** → `get_latest_activity()`，按设备说明最新采集时刻和活动，不判断本人在线状态。
 - **"我今天主要在干嘛？"** → `get_activity_overview(period="today")`，检查每台设备的覆盖缺口，再按需下钻或查询统计；将总览返回的明确起止传给统计工具以保持范围一致。
-- **"我这周在 VSCode 上花了多久？"** → `get_app_breakdown(period="this_week")`，从结果里挑出对应应用，秒换算成小时。
+- **"我这周在 VSCode 上花了多久？"** → `get_app_sessions(app="Code.exe", period="this_week")`。
+- **"最近一周运行正常吗？"** → `get_system_health()`，按设备说明观察到的状态和异常时段。
 - **"我有没有在摸鱼？"** → `get_category_stats(hours_back=24)`，看 `entertainment` 占比。
 - **"把我下午查鸣潮攻略那几条标成娱乐"** → 先 `search_activity(query="鸣潮", hours_back=12)` 拿到各条 `id`，再对每条 `apply_label(record_id=..., category="entertainment", note="用户确认是查游戏攻略")`。
 - **快速总结** → `ask_agent(question="我昨天写了多久代码")`。

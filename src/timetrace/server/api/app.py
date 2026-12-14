@@ -24,6 +24,7 @@ from timetrace.server.api.routes import (
     blob,
     feedback,
     ingest,
+    insights,
     llm_requests,
     records,
     reports,
@@ -67,7 +68,8 @@ def create_app(
     # Build MCP first so we can wire its session manager into FastAPI lifespan.
     # FastMCP's streamable_http_app() needs the session manager's anyio task
     # group running for the whole app lifetime; mounting alone isn't enough.
-    mcp_server = build_mcp_server(db, vlm_cfg, embedding_client)
+    background_tasks = {}
+    mcp_server = build_mcp_server(db, vlm_cfg, embedding_client, background_tasks=background_tasks)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -111,6 +113,7 @@ def create_app(
     # api_host / api_port default values; overridden by main.py if needed
     app.state.api_host = "127.0.0.1"
     app.state.api_port = 8765
+    app.state.background_tasks = background_tasks
     install_observability(app, db)
 
     # Phase 1 (login system): cookie-session routes.
@@ -129,6 +132,11 @@ def create_app(
     # ``auth=None → ingest open`` pattern below.
     business_deps = [Depends(require_principal)] if users is not None else []
     app.include_router(records.router, prefix="/v1", dependencies=business_deps)
+    app.include_router(
+        insights.router,
+        prefix="/v1",
+        dependencies=[Depends(require_principal)] if auth is not None else business_deps,
+    )
     app.include_router(audit.router, prefix="/v1", dependencies=business_deps)
     app.include_router(llm_requests.router, prefix="/v1", dependencies=business_deps)
     app.include_router(summaries.router, prefix="/v1", dependencies=business_deps)

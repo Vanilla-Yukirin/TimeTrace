@@ -57,6 +57,8 @@ install -m 755 timetrace-update.sh "$HOME/.local/bin/timetrace-update"
 
 更新器不自动覆盖宿主机 nginx 或 Tailscale 配置。普通 API 的 `Host` / `X-Forwarded-Host` 应使用 `$http_host` 保留外部端口；MCP 使用专用精确映射，未知 Host/Origin 继续交给后端拒绝。不要用通配符或关闭 CSRF/重绑定保护代替配置。
 
+升级已有站点时，先将模板的 `location = /readyz` 和 `location = /metrics` 加入原站点，保留该主机的 MCP maps。按上面的步骤验证并重载 nginx，再运行更新器。缺少路由时这两个路径会回落到 SPA 首页，更新器的网关检查会失败。检查脚本使用 curl、Python 3 和 grep，校验探活与就绪的 JSON 状态、匿名指标请求的 401 和首页标记。凭据有效时另验收 `/metrics` 的 Prometheus 文本。
+
 ## 日常发布与回滚
 
 长期分支为 `main`（开发）与 `deploy`（制品发布指针）。生产发布和主机激活需要对应授权；文档修改和分支整理不自动触发发布。

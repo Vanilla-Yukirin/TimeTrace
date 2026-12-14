@@ -188,7 +188,6 @@ class RequestTelemetry:
 def install_observability(app, db):
     metrics = ServerMetrics()
     app.state.metrics = metrics
-    app.state.background_tasks = {}
     app.add_middleware(RequestTelemetry, metrics=metrics)
 
     @app.get("/readyz", include_in_schema=False)

@@ -26,6 +26,8 @@ from timetrace.server.users import UserStore
 GATED_ENDPOINTS = [
     ("GET", "/v1/records?start=0&end=99999999999999&limit=1", None),
     ("GET", "/v1/apps", None),
+    ("GET", "/v1/app-sessions?app=Editor", None),
+    ("GET", "/v1/system-health", None),
     ("GET", "/v1/runtime-info", None),
     ("GET", "/v1/categories", None),
     (

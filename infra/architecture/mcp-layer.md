@@ -38,6 +38,8 @@
 | `get_latest_activity` | `device_id?` | 每设备最新采集记录、采集年龄、首次入库时间、最后联系时间、分析状态；不是用户在线探针 |
 | `get_activity_overview` | `period, start_iso/end_iso, device_id?, max_grain=day, limit=50` | 每设备粗到细摘要回退，返回非重叠窗、覆盖缺口和截断状态；不现场调用模型 |
 | `list_devices` | 无参数 | 设备 ID、名称、描述，供其他读工具选择设备范围 |
+| `get_app_sessions` | `app, hours_back=24, period?, start_iso/end_iso?, device_id?, gap_minutes=15, limit=100, offset=0` | 以应用名或进程名查前台累计时长与每段起止，合并重叠，分段间隙不计时 |
+| `get_system_health` | `hours_back=168, period?, start_iso/end_iso?, device_id?, gap_minutes=15` | 查询各设备的采集、联系、入库、上传延迟、分析积压、摘要覆盖与记录缺口 |
 | `query_stats` | `metric, period, device_id?` | 时间/条数聚合；支持按设备统计和跨设备墙钟并集 |
 | `search_activity` | `query: str, limit=20(≤2000), hours_back/start_iso/end_iso` | 关键词 + 语义（embedding）RRF 融合检索，走 `server/retrieval.py::retrieve_records`（与 `/v1/search/text`、Web Agent 同一路径）；附 `related_summaries` |
 | `get_recent_activity` | `hours_back=24(≤720), limit=50(≤2000), cursor, order=asc` | 原始记录分页；明确 `has_more`，固定查询窗/入库高水位，按 `(ts_start,id)` 稳定排序，支持 DESC |
@@ -50,6 +52,8 @@
 近况、分页和摘要窗口的新契约返回带毫秒与时区偏移的 ISO 时间。时区来自请求 `X-Timezone`，否则使用服务端设置。分页/下钻原样回传时间字符串。
 
 ### 读取契约与兼容边界
+
+- 具体应用的时长和时段用 `get_app_sessions`。应用排名用 `get_app_breakdown`。检查运行情况用 `get_system_health`。两个新工具的筛选、窗口、返回字段与 [REST 查询契约](api-server.md#应用会话与运行健康) 一致，错误通过 `error` 返回。服务更新后重新读取 `tools/list`，使用工具白名单的消费端需加入这两个名称。
 
 - “刚刚做什么”使用 `get_latest_activity`；“今天做什么”使用 `get_activity_overview`；逐条回放才使用 `get_recent_activity`。工具文档、Web Agent prompt 与仓库分发的 Skill 同步此路由。
 - 分页默认 ASC 保持旧行为，新增 `order=desc`。`next_cursor` 变为不透明选择器，固定时间窗、设备和方向；同毫秒记录用 ID 破同值，取 `limit+1` 精确判断末页。旧 record-ID cursor 仍接受，但只新游标有固定窗/入库高水位保证。高水位并非数据库事务快照：已有记录的分析可更新，删除/VACUUM 等维护后应重新开始查询。

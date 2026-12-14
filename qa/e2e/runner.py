@@ -349,6 +349,20 @@ async def run(completed):
                     return value if value["devices"][0]["summary_state"] == "covered" else None
 
                 overview_result = await until("background summary and MCP overview", overview)
+                session_args = {**bounds, "app": rows[0]["app_name"]}
+                sessions = await mcp("get_app_sessions", session_args)
+                assert sessions == (await api.get("/v1/app-sessions", params=session_args)).json()
+                assert sessions["total_seconds"] > 0 and sessions["session_count"] == 1
+                for health in (
+                    await mcp("get_system_health", bounds),
+                    (await api.get("/v1/system-health", params=bounds)).json(),
+                ):
+                    assert health["background_tasks_running"]["worker"]
+                    device = health["devices"][0]
+                    assert device["analysis"]["embedded"] == 3
+                    assert device["summary"]["coverage_ratio"] == 1
+                    assert device["record_count"] == 3
+                completed.append("sessions_and_health_rest_mcp")
                 item = overview_result["devices"][0]["items"][0]
                 summaries = await mcp(
                     "search_summaries",

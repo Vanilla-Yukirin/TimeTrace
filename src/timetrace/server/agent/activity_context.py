@@ -253,6 +253,41 @@ def summary_item(row: dict, now: int) -> dict:
     }
 
 
+def check_window_length(start: int, end: int) -> None:
+    # A 31-day civil period can span an extra hour across a fall-back.
+    local_start = dt.datetime.fromisoformat(iso(start)).replace(tzinfo=None)
+    local_end = dt.datetime.fromisoformat(iso(end)).replace(tzinfo=None)
+    if local_end - local_start > dt.timedelta(days=31):
+        raise ValueError("window is limited to 31 days; split longer ranges")
+
+
+def select_windows(rows: list[dict], start: int, end: int) -> list[dict]:
+    """Pick disjoint windows from ready candidates ordered coarse to fine."""
+    selected: list[dict] = []
+    starts: list[int] = []
+    for row in rows:
+        a, b = row["window_start"], row["window_end"]
+        if a < start or b > end:
+            continue
+        index = bisect_left(starts, a)
+        if index and selected[index - 1]["window_end"] > a:
+            continue
+        if index < len(selected) and selected[index]["window_start"] < b:
+            continue
+        selected.insert(index, row)
+        starts.insert(index, a)
+    return selected
+
+
+def source_coverage(row: dict, times: list[int]) -> dict:
+    count = bisect_left(times, row["window_end"]) - bisect_left(times, row["window_start"])
+    return {
+        "captured_records": count,
+        "summary_record_count": row["record_count"],
+        "record_count_matches": count == row["record_count"],
+    }
+
+
 async def activity_overview(
     db: Database,
     *,
@@ -269,11 +304,7 @@ async def activity_overview(
     each returned window's stored record count with the current source count.
     """
     now = int(time.time() * 1000)
-    # Civil 31-day spans can be 31 days + 1 hour across a fall-back transition.
-    local_start = dt.datetime.fromisoformat(iso(start)).replace(tzinfo=None)
-    local_end = dt.datetime.fromisoformat(iso(end)).replace(tzinfo=None)
-    if local_end - local_start > dt.timedelta(days=31):
-        raise ValueError("overview is limited to 31 days; split longer ranges")
+    check_window_length(start, end)
     grains = ["week", "day", "6h", "1h", "5min"]
     grains = grains[grains.index(max_grain) :]
     labels = await db.device_labels()
@@ -309,21 +340,12 @@ async def activity_overview(
         rows_by_device.setdefault(row["device_scope"], []).append(dict(row))
     output = []
     for did, rows in sorted(rows_by_device.items()):
-        selected: list[dict] = []
-        starts: list[int] = []
-        for row in rows:  # coarse→fine, oldest→newest at each level
-            a, b = row["window_start"], row["window_end"]
-            if a < start or b > min(end, now):
-                continue
-            if row["status"] != "narrated" or not (row.get("description") or "").strip():
-                continue
-            index = bisect_left(starts, a)
-            if index and selected[index - 1]["window_end"] > a:
-                continue
-            if index < len(selected) and selected[index]["window_start"] < b:
-                continue
-            selected.insert(index, row)
-            starts.insert(index, a)
+        ready = [
+            row
+            for row in rows
+            if row["status"] == "narrated" and (row.get("description") or "").strip()
+        ]
+        selected = select_windows(ready, start, min(end, now))
         available = len(selected)
         selected = selected[:limit]
         times = timestamps.get(did, [])
@@ -331,19 +353,11 @@ async def activity_overview(
         source_mismatches = 0
         items = []
         for row in selected:
-            source_count = bisect_left(times, row["window_end"]) - bisect_left(
-                times, row["window_start"]
-            )
-            summary_count = row["record_count"]
-            matches = summary_count == source_count
-            covered += source_count
-            source_mismatches += not matches
+            coverage = source_coverage(row, times)
+            covered += coverage["captured_records"]
+            source_mismatches += not coverage["record_count_matches"]
             item = summary_item(row, now)
-            item["source_coverage"] = {
-                "captured_records": source_count,
-                "summary_record_count": summary_count,
-                "record_count_matches": matches,
-            }
+            item["source_coverage"] = coverage
             items.append(item)
         total = counts.get(did, 0)
         # Gaps are time ranges without returned narratives, not inactivity intervals.

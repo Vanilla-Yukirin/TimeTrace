@@ -38,6 +38,8 @@
 | GET | `/v1/records` | 时间范围查询（见下参数） | [records.py](../../src/timetrace/server/api/routes/records.py) |
 | GET | `/v1/records/{record_id}` | 单条详情（含 screenshots 列表） | records.py |
 | GET | `/v1/apps` | distinct app_name + count（降序，筛选 UI 用） | records.py |
+| GET | `/v1/app-sessions` | 指定应用的前台时长和使用时段 | [insights.py](../../src/timetrace/server/api/routes/insights.py) |
+| GET | `/v1/system-health` | 后台任务及分设备采集、上传、分析、摘要情况 | insights.py |
 | GET | `/v1/categories` | 可见分类列表 | feedback.py |
 | GET | `/v1/runtime-info` | version / data_dir / api_host / api_port（Settings 页只读） | records.py |
 | POST | `/v1/feedback` | 用户确认 / 修正分类 | feedback.py |
@@ -81,6 +83,8 @@
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
 | GET | `/healthz` | **无** | 探活，systemd / nginx / CI smoke 打 |
+| GET | `/readyz` | **无** | 检查数据库和后台任务，就绪返回 JSON 200，异常返回 503 |
+| GET | `/metrics` | cookie 或 bearer | Prometheus 指标，未认证返回 401 |
 | GET | `/blob/{path:path}` | `require_principal` | 原图灯箱（全分辨率截图原件，path-traversal 防护） |
 | GET | `/skill` | **无** | 返回 `skills/timetrace/SKILL.md`（文档非访问，MCP 仍 bearer-gated） |
 | ANY | `/mcp/*` | `BearerOnlyMiddleware`（专用 bearer） | MCP streamable-HTTP，见 [MCP Layer](mcp-layer.md) |
@@ -125,6 +129,37 @@
 - 未携带时回退 `TIMETRACE_TZ`，再回退进程本地时区（即旧行为）。
 - SPA 通过 `lib/api.ts::tzHeaders()` 在所有请求上携带浏览器时区，显示也按浏览器时区。
 - 金字塔是存储的派生层，6h/day/week 窗按 `TIMETRACE_TZ`（服务端时区）切；`/v1/summaries` 响应同时返回 `timezone` 与 `pyramid_timezone`，两者不同时粗粒度窗会跨越视图日边界。叙述文本里的时刻也是金字塔时区。
+
+## 应用会话与运行健康
+
+两个 GET 接口与同名功能的 MCP 工具共享查询逻辑。可传 `device_id` 和 `gap_minutes`（默认 15，范围 0–1440）。时间窗为左闭右开，选择以下一种方式。
+
+- 滚动窗口 `hours_back` 取 1–720 小时。
+- `period=today/this_week/this_month` 按请求时区的自然日零点起算。
+- 同时传 `start_iso`、`end_iso`，可带 `period=custom`，最长 31 天。带偏移的时间优先，URL 中的加号编码为 `%2B`。
+
+### GET /v1/app-sessions
+
+```http
+GET /v1/app-sessions?app=Editor.exe&hours_back=720&gap_minutes=15
+```
+
+`app` 必填，精确匹配应用名或进程名，ASCII 忽略大小写。默认 24 小时。仅使用已闭合且原始跨度在 (0, 300] 秒内的记录，先裁剪到窗口，再合并重叠。间隙小于等于阈值时归为同一段。跨设备同一时刻只计一次。
+
+`total_seconds`、`record_count`、`session_count` 为全部结果的统计。按时间升序的 `sessions` 含起止、前台秒数 `active_seconds`、含间隙的跨度 `span_seconds`、记录数和设备 ID。设备名称见 `devices`。时长保留毫秒精度。每页 `limit` 默认 100，最大 2000。若 `has_more`，保持筛选并用 `next_offset` 作 `offset`，将 `window_start_iso/window_end_iso` 传回为自定义起止。历史补传和记录闭合可能改变分段，跨页查询期间出现此类变化时从首页重查。
+
+### GET /v1/system-health
+
+```http
+GET /v1/system-health?hours_back=168
+```
+
+默认最近 7 天。返回查询时的 `background_tasks_running` 及各台设备的 `devices`。最后采集、联系、首次入库的最新值分别独立计算，涵盖全历史。其余统计按窗口内的采集起点选记录。
+
+- `upload` 按首次入库减去采集时间，分别给出非负延迟的 P50、P95、最大值和超过 5 分钟的条数。负延迟单列以排查时钟偏差。`pre_window_records_received` 单独按入库时间统计窗口内收到的更早采集记录。服务端无法看到未发出的数据，`client_outbox_pending=null`，实时数量见客户端 `/api/status`。
+- `analysis` 包含状态分布、待处理和处理中的数量、最老待处理时长、最终失败、已完成 VLM、已生成描述、已分类及有向量的记录数。无图跳过也可能进入 `vlm_done`。
+- `summary.coverage_ratio` 为已闭合、含叙述且汇总条数与当前记录数一致的非重叠设备窗口所含记录占比。无记录时为 null。条数不符的窗口最多列 5 个样本。
+- `capture_gaps` 统计相邻记录之间超过阈值的时段，列出最长 10 段。窗口两端没有足够观测的时间不计入。仅凭间隙无法区分空闲与漏录。
 
 ## `/v1/records` 参数
 

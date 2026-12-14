@@ -57,6 +57,8 @@ async def test_metrics_auth_request_ids_and_bounded_route_labels(monitored_app):
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as api:
         assert (await api.get("/metrics")).status_code == 401
+        assert (await api.get("/v1/system-health")).status_code == 401
+        assert (await api.get("/v1/app-sessions?app=Editor")).status_code == 401
         response = await api.get("/healthz", headers={"X-Request-ID": "fixture-request"})
         assert response.headers["x-request-id"] == "fixture-request"
         response = await api.get("/healthz", headers={"X-Request-ID": "invalid/id"})
@@ -81,6 +83,10 @@ async def test_readiness_detects_stopped_required_task_and_database(monitored_ap
         await task
         app.state.background_tasks["worker"] = task
         assert (await api.get("/readyz")).status_code == 503
+        response = await api.get(
+            "/v1/system-health", headers={"Authorization": "Bearer fixture-token"}
+        )
+        assert response.json()["background_tasks_running"] == {"worker": False}
         app.state.background_tasks.clear()
         await db.close()
         assert (await api.get("/readyz")).status_code == 503

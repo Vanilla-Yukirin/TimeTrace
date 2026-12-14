@@ -12,6 +12,11 @@ LOCATIONS = re.findall(r"location\s+([^{}]+)\{([^{}]+)\}", TEMPLATE)
 PROXIES = [(name.strip(), body) for name, body in LOCATIONS if "proxy_pass" in body]
 
 
+@pytest.mark.parametrize("path", ["/readyz", "/metrics"])
+def test_diagnostics_bypass_spa_fallback(path):
+    assert "proxy_pass http://127.0.0.1:8765;" in dict(PROXIES)["= " + path]
+
+
 @pytest.mark.parametrize("location,body", PROXIES, ids=[name for name, _ in PROXIES])
 def test_proxy_preserves_external_authority(location, body):
     # Each location sets its own headers, so checking only /v1/ misses the

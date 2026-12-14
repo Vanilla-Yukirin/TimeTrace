@@ -21,10 +21,12 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from timetrace.server.agent import insights
 from timetrace.server.agent.activity_context import (
     PRESENCE_NOTE,
     activity_overview,
     activity_page,
+    check_window_length,
     latest_activity,
     summary_item,
 )
@@ -354,6 +356,83 @@ def _stats_window(
         return start_ms, end_ms, hours_back
     start_ms, end_ms = _window(hours_back)
     return start_ms, end_ms, hours_back
+
+
+def _insight_window(
+    hours_back: int,
+    period: str | None,
+    start_iso: str | None,
+    end_iso: str | None,
+    device_id: str | None,
+    gap_minutes: int,
+) -> dict:
+    if not 0 <= gap_minutes <= 1440:
+        raise ValueError("gap_minutes must be between 0 and 1440")
+    if start_iso is not None or end_iso is not None:
+        if period not in (None, "custom"):
+            raise ValueError("explicit bounds require period=custom or no period")
+        period = "custom"
+    if period is not None:
+        start, end = _period_bounds(period, start_iso, end_iso, 0)
+    else:
+        if not 1 <= hours_back <= _MAX_HOURS:
+            raise ValueError("hours_back must be between 1 and 720")
+        start, end = _window(hours_back)
+    check_window_length(start, end)
+    return dict(
+        start=start,
+        end=end,
+        device_id=_scope_device(device_id),
+        gap_minutes=gap_minutes,
+        max_record_ms=_MAX_PLAUSIBLE_RECORD_MS,
+    )
+
+
+async def get_app_sessions(
+    db: Database,
+    app: str,
+    hours_back: int = 24,
+    period: str | None = None,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+    device_id: str | None = None,
+    gap_minutes: int = 15,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    app = app.strip()
+    if not app:
+        return {"error": "app must be a non-empty app or process name"}
+    if not 1 <= limit <= _MAX_LIMIT or offset < 0:
+        return {"error": "limit must be between 1 and 2000 and offset must be non-negative"}
+    try:
+        window = _insight_window(hours_back, period, start_iso, end_iso, device_id, gap_minutes)
+    except (ValueError, OverflowError, OSError) as exc:
+        return {"error": str(exc)}
+    return await insights.app_sessions(db, app=app, limit=limit, offset=offset, **window)
+
+
+async def get_system_health(
+    db: Database,
+    hours_back: int = 168,
+    period: str | None = None,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+    device_id: str | None = None,
+    gap_minutes: int = 15,
+    *,
+    background_tasks: dict | None = None,
+) -> dict:
+    try:
+        window = _insight_window(hours_back, period, start_iso, end_iso, device_id, gap_minutes)
+    except (ValueError, OverflowError, OSError) as exc:
+        return {"error": str(exc)}
+    result = await insights.system_health(db, **window)
+    if background_tasks is not None:
+        result["background_tasks_running"] = {
+            name: not task.done() for name, task in background_tasks.items()
+        }
+    return result
 
 
 async def get_app_breakdown(
@@ -1184,8 +1263,44 @@ TOOL_SCHEMAS = [
     },
 ]
 
+_INSIGHT_PROPERTIES = {
+    "device_id": _str_param("可选设备 ID，默认全部设备"),
+    "hours_back": _int_param("滚动小时数，1 到 720"),
+    "period": {"type": "string", "enum": list(_VALID_PERIODS)},
+    "start_iso": _str_param("自定义起点，和 end_iso 成对使用，最多 31 天"),
+    "end_iso": _str_param("自定义终点，不含该时刻"),
+    "gap_minutes": _int_param("间隙阈值，默认 15 分钟，0 到 1440"),
+}
+
 TOOL_SCHEMAS.extend(
     [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_app_sessions",
+                "description": "查某个应用用了多久、分别在什么时候，默认最近24小时。"
+                "按前台区间并集计算，短间隙合并分段但不计时。自然日从零点起。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        **_INSIGHT_PROPERTIES,
+                        "app": _str_param("精确应用名或进程名，如 Editor 或 editor.exe"),
+                        "limit": _int_param("每页会话数，默认 100，最多 2000"),
+                        "offset": _int_param("翻页用 next_offset 并复用返回的窗口起止"),
+                    },
+                    "required": ["app"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_system_health",
+                "description": "查运行情况、上传延迟、分析队列、摘要覆盖和记录缺口。"
+                "默认最近7天。缺口不能证明漏录或离线。",
+                "parameters": {"type": "object", "properties": _INSIGHT_PROPERTIES},
+            },
+        },
         {
             "type": "function",
             "function": {
@@ -1245,6 +1360,8 @@ _IMPLS = {
     "get_latest_activity": get_latest_activity,
     "get_activity_overview": get_activity_overview,
     "get_app_breakdown": get_app_breakdown,
+    "get_app_sessions": get_app_sessions,
+    "get_system_health": get_system_health,
     "get_category_stats": get_category_stats,
     "query_stats": query_stats,
     "search_summaries": search_summaries,
@@ -1266,7 +1383,7 @@ async def dispatch_tool(
     fn = _IMPLS.get(name)
     if fn is None:
         return {"error": f"unknown tool: {name}"}
-    arguments = {k: v for k, v in arguments.items() if k != "embedding"}
+    arguments = {k: v for k, v in arguments.items() if k not in ("embedding", "background_tasks")}
     try:
         if name in _NEEDS_EMBEDDING:
             return await fn(db, **arguments, embedding=embedding)
